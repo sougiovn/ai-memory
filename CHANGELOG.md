@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model ids, and which model goes through the Responses endpoint (#763).
 
 ### Fixed
+- The Docker wrapper (`bin/ai-memory`) now honours a set
+  `AI_MEMORY_SERVER_URL` for thin-client commands instead of letting its helper
+  container read a host-loopback URL as itself. On macOS a loopback URL is
+  rewritten to Docker Desktop's `host.docker.internal` alias for the helper's
+  environment only, preserving scheme, port, and path; on Linux the helper joins
+  the host network so the literal loopback URL works. Remote URLs, an unset
+  variable, and the value `install-mcp` / `install-hooks` / `setup-agent` bake
+  into host config are unchanged. Previously the wrapper only bridged the
+  default `127.0.0.1:49374`, so an operator who moved ai-memory to a free
+  loopback port — as the OpenCode 2 collision note advises — could no longer run
+  `status`, `search`, or `bootstrap` through the wrapper. (#TBD)
 - The Windows Docker wrapper (`bin/ai-memory.ps1`) now forwards the same
   provider credentials and host-config env vars as the POSIX wrapper into the
   helper container. A host-exported `GEMINI_API_KEY` / `GOOGLE_API_KEY`,

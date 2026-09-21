@@ -63,6 +63,27 @@ case "${1:-}" in
       *) printf 'unexpected inspect format: %s\n' "${4:-<missing>}" >&2; exit 2 ;;
     esac
     ;;
+  info)
+    # Docker-only security probes; empty output keeps the podman fallback quiet
+    # too, so the wrapper reads "not rootless, no SELinux".
+    exit 0
+    ;;
+  run)
+    # The helper invocation under test. "$*" was already logged above; also
+    # record each `-e NAME` (no value), resolved from this process's
+    # environment, because that is where the container would take it from.
+    prev=""
+    for arg in "$@"; do
+      if [ "${prev}" = "-e" ]; then
+        case "${arg}" in
+          *=*) ;;
+          *) printf 'ENV %s=%s\n' "${arg}" "${!arg:-}" >>"${AI_MEMORY_WRAPPER_TEST_LOG}" ;;
+        esac
+      fi
+      prev="${arg}"
+    done
+    exit 0
+    ;;
   *)
     printf 'unexpected docker command: %s\n' "$*" >&2
     exit 2
@@ -107,6 +128,96 @@ assert_contains "${TMP_ROOT}/compose/docker.log" "compose up -d"
 if [ -e "${TMP_ROOT}/compose/cache/ai-memory/recreate-ai-memory.sh" ]; then
   fail "Compose-owned container unexpectedly produced a standalone recreation script"
 fi
+
+# ---- thin-client vs host-config server URL handling ----------------------
+#
+# The wrapper runs the real CLI inside a helper container. On macOS a
+# thin-client command must reach the host-published server through Docker
+# Desktop's host alias, while a host-config command bakes the literal URL into
+# host files. On Linux a loopback URL needs host networking. Drive the real
+# wrapper against the fake engine and assert on the `run` command it logs. The
+# `uname` shim (the same technique the hooks-shell CI job uses for `awk`) picks
+# the platform arm; `${subcommand}` is intentionally word-split.
+
+run_url_case() {
+  local name="$1" uname_s="$2" subcommand="$3" server_url="$4"
+  local case_dir="${TMP_ROOT}/url_${name}"
+  local log="${case_dir}/docker.log"
+  local shim_dir="${case_dir}/shim"
+  mkdir -p "${case_dir}/home" "${case_dir}/cache" "${shim_dir}"
+  : >"${log}"
+  cat >"${shim_dir}/uname" <<UNAME
+#!/usr/bin/env bash
+case "\${1:-}" in
+  -m) printf 'arm64\n' ;;
+  *) printf '%s\n' "${uname_s}" ;;
+esac
+UNAME
+  chmod 0755 "${shim_dir}/uname"
+
+  local server_assign=()
+  if [ -n "${server_url}" ]; then
+    server_assign=("AI_MEMORY_SERVER_URL=${server_url}")
+  fi
+
+  (
+    cd "${case_dir}"
+    env -u AI_MEMORY_SERVER_URL -u AI_MEMORY_DATA_DIR \
+      "${server_assign[@]+"${server_assign[@]}"}" \
+      PATH="${shim_dir}:${PATH}" \
+      HOME="${case_dir}/home" \
+      XDG_CACHE_HOME="${case_dir}/cache" \
+      AI_MEMORY_DOCKER="${FAKE_DOCKER}" \
+      AI_MEMORY_NO_VERSION_CHECK=1 \
+      AI_MEMORY_WRAPPER_TEST_LOG="${log}" \
+      "${ROOT}/bin/ai-memory" ${subcommand} >/dev/null 2>&1
+  )
+}
+
+# macOS: a set loopback URL is rewritten to the Docker Desktop host alias for
+# the helper only, keeping the port, so `status` reaches the host-published
+# server at the non-default port.
+run_url_case darwin_loopback Darwin "status" "http://127.0.0.1:49375"
+assert_contains "${TMP_ROOT}/url_darwin_loopback/docker.log" \
+  "-e AI_MEMORY_SERVER_URL=http://host.docker.internal:49375"
+assert_not_contains "${TMP_ROOT}/url_darwin_loopback/docker.log" \
+  "AI_MEMORY_SERVER_URL=http://127.0.0.1:49375"
+assert_not_contains "${TMP_ROOT}/url_darwin_loopback/docker.log" "--network host"
+
+# macOS: a remote URL is already reachable and stays verbatim.
+run_url_case darwin_remote Darwin "status" "http://192.168.0.90:49374"
+assert_contains "${TMP_ROOT}/url_darwin_remote/docker.log" \
+  "ENV AI_MEMORY_SERVER_URL=http://192.168.0.90:49374"
+assert_not_contains "${TMP_ROOT}/url_darwin_remote/docker.log" "host.docker.internal"
+
+# macOS: an unset URL keeps the historical host-alias default.
+run_url_case darwin_default Darwin "status" ""
+assert_contains "${TMP_ROOT}/url_darwin_default/docker.log" \
+  "-e AI_MEMORY_SERVER_URL=http://host.docker.internal:49374"
+
+# macOS: a host-config command bakes the literal loopback URL into host files
+# (host.docker.internal does not resolve on the host).
+run_url_case darwin_host_config Darwin "install-mcp --client opencode2" "http://127.0.0.1:49375"
+assert_contains "${TMP_ROOT}/url_darwin_host_config/docker.log" \
+  "ENV AI_MEMORY_SERVER_URL=http://127.0.0.1:49375"
+assert_not_contains "${TMP_ROOT}/url_darwin_host_config/docker.log" "host.docker.internal"
+
+# Linux: a set loopback URL gets --network host and is passed literally.
+run_url_case linux_loopback Linux "status" "http://127.0.0.1:49375"
+assert_contains "${TMP_ROOT}/url_linux_loopback/docker.log" "--network host"
+assert_contains "${TMP_ROOT}/url_linux_loopback/docker.log" \
+  "ENV AI_MEMORY_SERVER_URL=http://127.0.0.1:49375"
+assert_not_contains "${TMP_ROOT}/url_linux_loopback/docker.log" "host.docker.internal"
+
+# Linux: an unset URL keeps the historical host networking (regression).
+run_url_case linux_unset Linux "status" ""
+assert_contains "${TMP_ROOT}/url_linux_unset/docker.log" "--network host"
+
+# Linux: a remote URL adds no host networking (unchanged).
+run_url_case linux_remote Linux "status" "http://192.168.0.90:49374"
+assert_not_contains "${TMP_ROOT}/url_linux_remote/docker.log" "--network host"
+assert_contains "${TMP_ROOT}/url_linux_remote/docker.log" \
+  "ENV AI_MEMORY_SERVER_URL=http://192.168.0.90:49374"
 
 # ---- multi-arch manifest version-check tests -----------------------------
 
@@ -238,4 +349,4 @@ else:
   run_version_check_case docker_classic_gated  "docker" "x86_64" "${H_INDEX}" "" "" "${MULTI_ARCH_JSON}" 0
 fi
 
-printf 'wrapper upgrade ownership checks passed\n'
+printf 'wrapper upgrade and server-url checks passed\n'

@@ -23,7 +23,10 @@
 #   AI_MEMORY_DATA_DIR      host path to bind-mount at /data instead (rare)
 #   AI_MEMORY_SERVER_URL    server URL for thin-client commands; if unset,
 #                           the wrapper reaches the host loopback server
-#                           started by the README quick start.
+#                           started by the README quick start. A loopback
+#                           value is rewritten for the helper on thin-client
+#                           commands; install-mcp/install-hooks/setup-agent
+#                           keep it literal for host config.
 #   COPILOT_GITHUB_TOKEN    GitHub token for AI_MEMORY_LLM_PROVIDER=copilot
 #   ANTHROPIC_OAUTH_TOKEN   Claude subscription token forwarded to helper
 #                           commands
@@ -576,7 +579,6 @@ export AI_MEMORY_HOOK_PLATFORM="${AI_MEMORY_HOOK_PLATFORM:-posix}"
 
 ENV_ARGS=()
 for var in \
-  AI_MEMORY_SERVER_URL \
   AI_MEMORY_AUTH_TOKEN \
   AI_MEMORY_LLM_PROVIDER \
   AI_MEMORY_LLM_MODEL \
@@ -611,6 +613,27 @@ do
     ENV_ARGS+=(-e "${var}")
   fi
 done
+
+# Thin-client commands make their HTTP calls FROM the helper container, where a
+# host-loopback URL means "this helper container" and every request fails. These
+# two predicates let the platform arms below treat such a URL specially while
+# leaving remote values (and an unset variable) alone.
+is_loopback_server_url() {
+  case "$1" in
+    http://* | https://*) ;;
+    *) return 1 ;;
+  esac
+  # Anchor the host so a lookalike such as `localhost.example.com` is not matched.
+  printf '%s\n' "$1" | grep -qE '^https?://(127\.0\.0\.1|localhost|\[::1\]|::1)([:/]|$)'
+}
+
+# Print the container-reachable equivalent of a loopback URL via Docker Desktop's
+# host alias, preserving scheme, port, and path; fail for anything else so
+# callers leave remote and unset values untouched.
+helper_server_url() {
+  is_loopback_server_url "$1" || return 1
+  printf '%s\n' "$1" | sed -E 's#^(https?://)(127\.0\.0\.1|localhost|\[::1\]|::1)#\1host.docker.internal#'
+}
 
 # The wrapper itself runs the CLI inside a short-lived helper container, while
 # the README server runs in the long-lived ai-memory container and publishes
@@ -749,9 +772,16 @@ if [ "${TOUCHES_HOST_FILES}" -eq 1 ] && [ "${ROOTLESS_DOCKER}" -eq 1 ]; then
 fi
 
 SELINUX_ARGS=()
-case "$(uname -s 2>/dev/null || true)" in
+HOST_OS="$(uname -s 2>/dev/null || true)"
+case "${HOST_OS}" in
   Linux)
-    if [ -z "${AI_MEMORY_SERVER_URL:-}" ]; then
+    # A thin-client command with a loopback AI_MEMORY_SERVER_URL means the
+    # host's loopback (the published server), which a bridge-networked helper
+    # cannot reach by that literal address; --network host makes it work.
+    # Unset keeps the historical default, and a host-config command makes no
+    # HTTP call, so its network mode stays as before.
+    if [ -z "${AI_MEMORY_SERVER_URL:-}" ] \
+      || { [ "${RENDERS_HOST_CONFIG}" -eq 0 ] && is_loopback_server_url "${AI_MEMORY_SERVER_URL}"; }; then
       NETWORK_ARGS=(--network host)
     fi
     # SELinux blocks the helper's container label from writing normal home
@@ -775,8 +805,9 @@ case "$(uname -s 2>/dev/null || true)" in
     # the URL into the *host* agent config, and host.docker.internal does NOT
     # resolve on the host — baking it in silently breaks MCP and every capture
     # hook. So for those commands we leave AI_MEMORY_SERVER_URL unset, letting
-    # the CLI render its host-reachable default (http://127.0.0.1:49374).
-    # (issue #107)
+    # the CLI render its host-reachable default (http://127.0.0.1:49374). For
+    # thin-client commands, a *set* loopback URL is rewritten to the same alias
+    # by the shared block below and keeps its own scheme/port/path. (issue #107)
     if [ -z "${AI_MEMORY_SERVER_URL:-}" ] && [ "${RENDERS_HOST_CONFIG}" -eq 0 ]; then
       ENV_ARGS+=(-e "AI_MEMORY_SERVER_URL=http://host.docker.internal:49374")
     fi
@@ -797,6 +828,24 @@ case "$(uname -s 2>/dev/null || true)" in
     fi
     ;;
 esac
+
+# AI_MEMORY_SERVER_URL is forwarded here instead of in the generic env loop above
+# because the helper-reachable form differs by command class and platform: a
+# macOS thin-client command must reach the host-published server through Docker
+# Desktop's alias, while a host-config command (install-mcp/install-hooks/
+# setup-agent) bakes the literal URL into host files and a remote URL is already
+# reachable verbatim.
+if [ -n "${AI_MEMORY_SERVER_URL:-}" ]; then
+  SERVER_URL_FOR_HELPER=""
+  if [ "${HOST_OS}" = "Darwin" ] && [ "${RENDERS_HOST_CONFIG}" -eq 0 ]; then
+    SERVER_URL_FOR_HELPER="$(helper_server_url "${AI_MEMORY_SERVER_URL}" || true)"
+  fi
+  if [ -n "${SERVER_URL_FOR_HELPER}" ]; then
+    ENV_ARGS+=(-e "AI_MEMORY_SERVER_URL=${SERVER_URL_FOR_HELPER}")
+  else
+    ENV_ARGS+=(-e AI_MEMORY_SERVER_URL)
+  fi
+fi
 
 # Mount the data dir at /data so commands that open the store
 # (status, bootstrap, search, write-page, lint, embed, …) see the

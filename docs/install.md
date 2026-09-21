@@ -142,11 +142,12 @@ Configuration is two optional environment variables:
 
 | Variable | Default | When to set it |
 |---|---|---|
-| `AI_MEMORY_SERVER_URL` | `http://127.0.0.1:49374` | When the server runs somewhere other than the same machine, such as `http://192.168.0.90:49374`. |
+| `AI_MEMORY_SERVER_URL` | `http://127.0.0.1:49374` | When the server is not on that default — a remote host such as `http://192.168.0.90:49374`, or an alternative local port such as `http://127.0.0.1:49375`. |
 | `AI_MEMORY_AUTH_TOKEN` | unset | When the server has bearer auth enabled. |
 
-For a single-laptop loopback server, set neither variable. For a
-remote or homelab server, put both in your shell rc or direnv file:
+For a single-laptop loopback server on the default port, set neither
+variable. For a server on a non-default loopback port, or a remote or
+homelab server, put the settings in your shell rc or direnv file:
 
 ```bash
 export AI_MEMORY_SERVER_URL="http://192.168.0.90:49374"
@@ -2097,11 +2098,12 @@ cd /path/to/project
 ai-memory bootstrap
 ```
 
-If you installed the Docker wrapper from the quick start and started the
-server on `127.0.0.1:49374`, the wrapper automatically reaches that host
-loopback server from its short-lived helper container. Set
-`AI_MEMORY_SERVER_URL=http://<server>:49374` only when the server is
-remote or uses a custom host/port.
+If you installed the Docker wrapper from the quick start, its short-lived
+helper container reaches a host-loopback server automatically — but the
+wrapper's own default is `127.0.0.1:49374`. If your server is not on that
+default, set `AI_MEMORY_SERVER_URL` to your loopback URL (for example
+`http://127.0.0.1:49375`); the wrapper makes a loopback URL reachable from the
+helper for you. When the server is remote, set it to the remote URL.
 
 **What gets ingested by default:**
 
@@ -2283,10 +2285,14 @@ ai-memory install-hooks --agent  claude-code --apply
 ```
 
 The installed Docker wrapper runs CLI commands inside a short-lived
-helper container. For local loopback servers, it automatically bridges
-that helper back to the host's `127.0.0.1:49374`, so `ai-memory status`,
-`ai-memory search`, and `ai-memory bootstrap` work with the same default
-URL as the generated agent config.
+helper container. For local loopback servers, it automatically connects
+that helper to the host's loopback, so `ai-memory status`,
+`ai-memory search`, and `ai-memory bootstrap` work with the same URL as the
+generated agent config — the default `127.0.0.1:49374`, or an explicit
+`AI_MEMORY_SERVER_URL` such as a non-default `http://127.0.0.1:49375`. On
+macOS the helper reaches a loopback URL through Docker Desktop's
+`host.docker.internal` alias; on Linux the helper joins the host network.
+Remote URLs are passed through unchanged.
 
 #### SELinux-enforcing hosts
 

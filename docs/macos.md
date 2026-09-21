@@ -147,6 +147,11 @@ Use this when you want the server data in a Docker volume while the agent still
 runs as a native macOS process. The wrapper renders host-side agent config with
 `http://127.0.0.1:49374`, but its own thin-client commands reach the server from
 inside a helper container via Docker Desktop's `host.docker.internal` alias.
+That also holds for an explicit `AI_MEMORY_SERVER_URL`: a loopback URL — for
+example a non-default port chosen to avoid the OpenCode 2 beta's default on
+49374 — is rewritten to the alias for the helper's environment only, while
+`install-mcp` / `install-hooks` / `setup-agent` still bake the literal
+host-reachable value into host agent config.
 
 This assumes the `ai-memory` thin-client wrapper is already on `PATH`; if
 `ai-memory --version` doesn't resolve yet, install it first via the
